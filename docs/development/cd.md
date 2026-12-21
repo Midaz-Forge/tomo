@@ -1,0 +1,276 @@
+# Continuous delivery
+
+## Release channels
+
+Everything merged to `main` is **beta**; only a version tag (`vX.Y.Z`) becomes **stable**.
+Delivery is split by trigger, so each run only contains what applies to it:
+
+| Workflow     | Trigger                                                    | Does                                                                                         |
+| ------------ | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `ci.yml`     | pull request, or called by `beta.yml`                      | checks (type-check, build, tests of the affected packages)                                   |
+| `beta.yml`   | push to `main`                                             | CI, then beta images and beta apps                                                           |
+| `stable.yml` | tag `vX.Y.Z`                                               | verifies and promotes the main images, then stable apps, then bumps the next patch on `main` |
+| `apps.yml`   | called by the two above (`channel`, `platform`, `publish`) | plan, native builds, GitHub release, updater mirror, Google Play                             |
+
+`beta.yml` runs CI first and publishes only if it passes (CI is called as a reusable workflow, so the checks run once per commit):
+
+| Channel | Trigger                                           | Images                                                                        | Apps                                                     | Google Play        |
+| ------- | ------------------------------------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------- | ------------------ |
+| beta    | push to `main`, after CI                          | `beta` and `sha-<commit>`                                                     | rolling `beta` prerelease, version `X.Y.Z-beta.<run>`    | `beta` track       |
+| stable  | tag `vX.Y.Z` on a commit that went through `main` | the commit's `sha-<commit>` images retagged `stable` and `X.Y.Z` (no rebuild) | immutable `vX.Y.Z` release, built with the final version | `production` track |
+
+There is no `latest` tag. Library packages never become container targets. No workflow
+deploys containers to a server or runs database migrations: production migrations run on the
+server through the `migrate` service in `compose.production.yaml` (see
+[Migrations on deploy](#migrations-on-deploy)).
+
+Releasing: bump `version` in `branding/defaults/tauri.conf.json` (or
+`frontend/src-tauri/tauri.conf.json` when the project has no variants) to the version being
+released. It always holds the **upcoming** release, because beta builds are `<it>-beta.<run>` and
+sort below it. Merge, wait for the main pipeline, then tag that commit `v<version>`. The tag run
+refuses commits without a complete `sha-<commit>` image set (they never passed CI on main) and
+never overwrites a version already published. Bump the version again right after releasing:
+until then beta app builds are skipped, because `X.Y.Z-beta.N` would sort below the released `X.Y.Z`.
+
+### API URL per environment
+
+The web image does not inline the API URL: the frontend reads `window.__APP_CONFIG__` from `/config.js`
+(`frontend/src/lib/runtime-config.ts`), a plain file of constants (`apiUrl`, optional `cdnUrl`) that every deployment
+provides, and falls back to the build-time `VITE_API_URL` / `VITE_CDN_URL`. The image ships an empty
+`frontend/public/config.js`; without a value in production the app throws `apiUrl is not configured` instead of calling
+`localhost`. `frontend/sws.toml` serves `/config.js` with `Cache-Control: no-cache` (scripts are otherwise cached for a
+year), so a changed file takes effect on the next page load.
+
+`compose.production.yaml` bind-mounts `frontend-config.js` (a sample; set your API URL) at `/public/config.js`. On any
+other platform mount the environment's file at the same path.
+
+The same image therefore serves beta and stable against different backends and stable still only retags. Native apps
+cannot read a server file: `apps.yml` keeps inlining `VITE_API_URL`/`VITE_CDN_URL` and needs a build per environment.
+A new key goes in `AppConfig` (`runtime-config.ts`) and in each environment's `config.js`.
+
+## Migrations on deploy
+
+`compose.production.yaml` defines a one-shot `migrate` service that uses the
+backend image and runs `bun run migrate:deploy` from `packages/sql`. The `api` and
+`worker` services depend on it with `service_completed_successfully`, so they
+start only after migrations succeed; a failed migration aborts `docker compose up`
+and keeps the previous containers running. The command is whatever the SQL
+package's `migrate:deploy` script does, so the compose file does not depend on a
+specific migration tool. `IMAGE_TAG` selects the channel (`stable` by default, `beta` for
+main builds); `BACKEND_IMAGE` overrides the backend image; pin images by digest for real deploys. Deploy with
+`docker compose -f compose.production.yaml pull && docker compose -f compose.production.yaml up -d`.
+
+Migrations run before the new API starts, so the previous version briefly serves
+traffic against the new schema: keep migrations backward compatible (expand, then
+contract in a later release).
+
+## CI gate and images
+
+CI (type-check, build and integration/E2E tests of the affected packages) runs first on every
+main push. Backend and frontend are not built a second time by CI there, because their image builds
+compile them. Only then do images publish; any CI failure publishes nothing. CI computes the affected
+packages once, against the last successful `beta.yml` run, and `beta.yml` reuses that result.
+
+Backend changes select API and worker; frontend changes select the web image. Turbo detects
+transitive dependents. Manual dispatch (`beta.yml`, after CI) selects `all`, `backend`, `worker` or
+`frontend`. Builds run in parallel (maximum six), with separate layer caches per service/variant.
+Images are built for `linux/amd64` and `linux/arm64` in one job, with arm64 emulated by QEMU (slower; no native runner). Built images receive `beta` and the full `sha-<commit>` tag. Services CI found unaffected are not
+rebuilt: the current `beta` image is also tagged `sha-<commit>`, so every commit that passed main
+has a complete image set and a tag can promote it.
+
+Workflow concurrency serializes publications per ref, without canceling a
+partially published run (that would leave `beta` and the registry cache half
+updated). Pushes that arrive meanwhile wait in the same group; intermediate pending runs are
+replaced, so CI diffs against the last successful push run instead of the previous push and no
+replaced commit's changes are skipped. Image digests are in the job summary (see the publication
+summary), not by tag.
+
+## App builds and releases
+
+Set repository variables `VITE_API_URL` and `VITE_APP_URL` to HTTPS production
+URLs. Optionally set `VITE_CDN_URL` to the media CDN base URL (enables `cdnSrcSet` image variants). They reach both native/web builds and Turbo's frontend build cache key.
+Set `DATABASE_URL` for the existing SQL/codegen build pipeline. Dependency install
+uses the root `packageManager` Bun version and `--frozen-lockfile --ignore-scripts`;
+the explicit build generates contracts. Docker stages use that same Bun version.
+Rust compiler is pinned in `apps.yml`; update deliberately with Cargo.lock.
+Third-party workflow actions are pinned to commit SHAs with version comments.
+
+- **Beta apps** build on a main push whose CI passed and affected the frontend. By default only
+  Windows, Linux and Android build, because macOS and iOS runners cost ten times a Linux one; set
+  repository variable `BETA_APP_PLATFORMS` (for example `all`, or `windows,linux,macos,android`) to
+  change it. They publish to one rolling prerelease named `beta`, recreated on every build, so
+  there is no release noise. Versions are `X.Y.Z-beta.<run number>`, injected into the Tauri config
+  overlay at build time; the file itself is untouched.
+- **Stable apps** build Windows (cross-compiled on Linux), Linux, macOS, Android and iOS in
+  parallel (maximum five) when a `vX.Y.Z` tag is pushed. `X.Y.Z` must equal the native version in
+  the Tauri config. Manual dispatch of `beta.yml` can build only desktop, Android or iOS and only
+  uploads Actions artifacts; publishing happens exclusively through pushes and tags (re-run a failed
+  tag run to retry).
+
+Each build uploads installers, metadata and optional store bundle to Actions
+artifacts (14-day retention). One downstream job verifies every expected platform,
+variant, version and source SHA, then uploads all public assets to a draft release
+before publishing it. Assets include platform/variant prefixes, `builds.json` and
+`SHA256SUMS`. Published stable versions cannot be overwritten. A failed draft publication can be retried from the same
+tag; builds that fail never publish a partial release.
+
+Native desktop signing/notarization is not configured here. Windows/macOS
+installers may prompt users because they are unsigned.
+
+## In-app desktop updates
+
+Installed Windows, Linux (AppImage) and macOS apps update themselves through
+`tauri-plugin-updater`. `DesktopUpdateBanner` (mounted in `__root.tsx`) checks on
+launch and every 6 hours and offers "Update and restart"; the periodic check never
+restarts on its own, so open work is not lost. Before the UI mounts, `main.tsx` awaits
+`installUpdateBeforeLaunch` (`native-updater.ts`): a pending release is downloaded, installed and the
+app relaunched without asking (5 s check timeout; offline or any failure just starts the app). Mobile apps and `.deb`/`.rpm` installs use their
+stores or package managers instead.
+
+One-time setup (run locally; nothing leaves the machine automatically):
+
+1. `bunx tauri signer generate -w ~/.tauri/updater.key` creates the signing key pair.
+2. Add secrets `TAURI_SIGNING_PRIVATE_KEY` (file contents) and
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, and variable `TAURI_UPDATER_PUBKEY` (the
+   `.pub` contents).
+3. Never lose the private key: apps signed with another key can never update and
+   need a manual reinstall.
+
+How it works: `build-native.py` adds `plugins.updater` and
+`bundle.createUpdaterArtifacts` through its CI config overlay, only for desktop
+platforms and only when `TAURI_UPDATER_PUBKEY` is set, so local and unsigned builds
+are unchanged. `apps.yml` does not use `tauri-action`, so `prepare-release.py`
+assembles the manifests itself: one `updater-<variant>.json` per variant (the
+default brand uses `updater-default.json`), listing each platform's signature and
+asset URL, uploaded to the release with the installers. A per-variant file name keeps
+different brands apart.
+
+The channel is compiled into the app through its updater endpoints, so each app follows its own channel:
+
+| Build  | GitHub manifest                                   | CDN manifest                         |
+| ------ | ------------------------------------------------- | ------------------------------------ |
+| stable | `releases/latest/download/updater-<variant>.json` | `updates/<variant>/latest.json`      |
+| beta   | `releases/download/beta/updater-<variant>.json`   | `updates/<variant>/beta/latest.json` |
+
+A stable release also replaces the beta channel's manifests, so beta installs update to the
+stable build when it ships, and keep following betas afterwards (`X.Y.Z-beta.N` sorts below `X.Y.Z`
+and above the previous release). Only the repository's latest stable release is served to stable
+installs, so betas never update them.
+
+**Private repositories:** installed apps cannot read GitHub releases, so the release job can mirror
+payloads and manifests into the public media bucket. Set secrets `S3_ACCESS_KEY_ID` and
+`S3_SECRET_ACCESS_KEY` and variables `VITE_CDN_URL`, `S3_BUCKET`, `S3_ENDPOINT` and optionally
+`S3_PREFIX` (the same bucket the backend uses; the CDN serves the prefix root).
+`publish-updater-cdn.py` uploads `updates/<variant>[/beta]/<version>/<payload>` and then the channel's
+`latest.json` (skipping with a notice when unconfigured). Beta payloads pile up with every main build:
+add a lifecycle rule expiring `updates/*/beta/` objects after a few weeks.
+When `VITE_CDN_URL` is set, `build-native.py` lists the CDN manifest first and the GitHub one second;
+the updater tries endpoints in order, so public repositories keep working without any bucket. The
+signature protects integrity, so a public bucket is safe.
+
+Without the CDN mirror, the repository (or the endpoint) must be reachable without authentication.
+The shipped version must increase on every release: the updater only offers strictly higher versions. The generated
+`frontend/src-tauri/tauri.conf.json` carries the `desktop-updater` capability
+(desktop-only through `platforms`); regenerate it with `bun run variant:prepare`
+in `frontend`.
+
+## Build cost (runner minutes)
+
+GitHub bills Linux 1x, Windows 2x and macOS 10x. To spend the least:
+
+- **Windows is cross-compiled on Linux** (`ubuntu-latest`) with `cargo-xwin`, LLVM/lld
+  and NSIS (`--runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis`).
+  Only the NSIS `-setup.exe` exists: MSI needs WiX and Windows. `cargo-xwin` and the
+  downloaded Windows SDK are cached; bump `CARGO_XWIN_VERSION` deliberately.
+- **macOS and iOS stay on `macos-latest`.** `xtool` only builds SwiftPM iOS apps and
+  neither it nor Tauri's bundler can produce a Tauri `.app`/`.dmg` or Xcode project off
+  macOS, so there is no supported Linux path. Cost is limited instead by building only
+  the published bundle (`--bundles dmg`), Rust/Bun caches, tag-only macOS/iOS builds by default
+  (`BETA_APP_PLATFORMS`) and frontend-only beta triggers.
+- Each build only bundles what is published; `CARGO_INCREMENTAL=0` keeps caches small.
+- Android also caches Gradle. CI cancels superseded PR runs (and build-only app
+  dispatches; publishing runs are never cancelled), caches Playwright browsers and the
+  Postgres/Redis/RabbitMQ test images, installs dependencies while the images load, and
+  only spawns the test jobs that will run (`detect` plans the matrix). Stable tags rerun
+  nothing: images are retagged and only the apps are rebuilt (their embedded version must change).
+- **Planning and bookkeeping jobs run on `ubuntu-slim`** (1 vCPU, 5 GB, unprivileged
+  container, 15-minute limit, $0.002/min against $0.006 for `ubuntu-latest`; GitHub
+  rounds each job up to a whole minute): `detect`, `plan`, `release`, `summary`,
+  dashboards sync. Anything needing Docker, a privileged step or more than 15 minutes
+  stays on `ubuntu-latest`. `.github/actionlint.yaml` registers the label for older
+  `actionlint` releases.
+- Every job has `timeout-minutes`, and the shared `.github/actions/setup-bun` action
+  installs the pinned Bun, restores the package cache and installs dependencies once
+  per job. Third-party actions are pinned by commit SHA.
+- Docker images use a GHCR registry cache (`:buildcache`, `mode=max`) beside the GHA
+  cache, so layers survive the 10 GB GitHub cache quota.
+
+## Android signing and Play
+
+Release builds require `ANDROID_KEYSTORE_BASE64` (base64 PKCS#12),
+`ANDROID_KEYSTORE_PASSWORD` (store and key password), and `ANDROID_KEY_ALIAS`.
+Without these, manual build-only runs create debug APKs; releases fail preflight.
+Generated Android projects are initialized after applying branding. Signing files
+are temporary and removed with an `always()` step.
+
+The pipeline sets compile/target SDK from `ANDROID_TARGET_SDK` in `apps.yml`
+(currently 36) in the runner-generated Gradle file, including older tracked projects.
+Runner build also pins AGP 8.9.1 with Gradle 8.11.1, compatible with API 36.
+Update these together as Google Play target policy evolves.
+
+`versionCode` is `100000000 + GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT`,
+supplied through a Tauri config overlay. The offset exceeds the old epoch-minute
+scheme. Attempts 1-99 are supported. Preserve the workflow identity/run counter;
+if migrating from another numbering scheme, verify the next number exceeds Play's
+last uploaded version. Codes do not depend on Git commit timestamps, and every beta and
+stable build gets its own, higher one.
+
+Google Play is part of the same pipeline instead of a separate promotion: the `play` job
+runs after the GitHub release, downloads the signed AAB built **by that same run** (so no
+artifact can expire before use), verifies it against the build metadata and uploads it: beta
+builds to the `beta` track, stable builds to `production`. Enable it with repository variable
+`GOOGLE_PLAY_ENABLED=true` and configure `PLAY_SERVICE_ACCOUNT_JSON` in GitHub environments
+`google-play-beta` and `google-play-production`; add required reviewers to the production
+environment so a stable tag waits for approval before reaching users. Uploads serialize across
+runs, while variant uploads run in parallel. Retry failed upload jobs from the same run; never
+rebuild an already published version.
+
+## iOS
+
+Default iOS build runs on macOS with Xcode, initializes `gen/apple` if missing,
+and builds an unsigned ARM64 simulator `.app`, distributed as
+`ios-<variant>-simulator.tar.gz`. This is a real iOS compile, not a device IPA;
+use an Apple Silicon simulator to run it. It needs no Apple Developer credentials.
+
+For a device IPA set repository variable `IOS_SIGNING_ENABLED=true` and
+`APPLE_DEVELOPMENT_TEAM`, then provide secrets `IOS_CERTIFICATE` (base64 `.p12`),
+`IOS_CERTIFICATE_PASSWORD` and `IOS_MOBILE_PROVISION` (base64 App Store provisioning
+profile). The profile must match the app identifier and signing team. Tauri imports
+temporary signing material and exports with `app-store-connect`. The build number
+uses the same monotonic scheme as Android, and signed builds keep the plain `X.Y.Z`
+marketing version on every channel (App Store Connect rejects prerelease versions). IPA is
+attached to the GitHub release; App Store Connect/TestFlight upload is not configured.
+
+## Template variants
+
+In the template, `VARIANTS` is a newline-separated list of branding slugs.
+Manual `variants` input accepts comma-separated slugs and overrides it. Empty
+selection builds the default brand. Images and native apps preserve a matrix per
+variant. All variants share one version tag/release (and one rolling `beta` prerelease); filenames and caches carry
+variant suffixes. Update `branding/defaults/tauri.conf.json` for the upcoming release version.
+Variant branding still uses the template's configured database and asset sources.
+Native initialization follows branding so generated projects use its identifier.
+Configure all selected variants with the same version and distinct Android
+package identifiers; Play preflight rejects conflicting variants. A single iOS provisioning
+profile can sign only matching identifiers; use default simulator mode for multiple
+variants or split signing credentials into variant-specific environments first.
+
+## Local verification
+
+Validate workflows with `actionlint .github/workflows/*.yml`.
+Planner and artifact assembly use Python's standard library and can be exercised
+locally with temporary output/summary files and synthetic artifacts, without building
+or publishing. Cross-platform signing, Xcode, Android SDK and real registry/store
+uploads require their respective runners and configured credentials.
+
+`stable.yml` ends with a `bump` job: `tauri.conf.json` holds the upcoming release, so after `vX.Y.Z` is published it commits `X.Y.(Z+1)` to `main` (`[skip ci]`, no-op if the file no longer holds the released version). Branch protection must allow `github-actions[bot]` to push to `main`; bump minor/major by hand.

@@ -1,0 +1,76 @@
+!.gitkeep
+tmp/
+.cache
+*.log
+!opengraph.*
+certificates
+
+# Artifacts
+build/
+coverage/
+generated/
+dist/
+out/
+
+# Dependencies
+node_modules/
+.pnp/
+.pnpm-store
+.pnp.js
+
+# Env files
+.env
+.env*.local
+
+# Expo
+.expo
+
+# IDEs
+.idea
+.vscode
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/settings.json
+!.vscode/tasks.json
+
+# Lefthook
+.githooks/
+lefthook-local.yml
+
+# Vendor
+.codex
+!.codex/
+.env.iranti
+.env.iranti.local
+.next
+.shopify
+.turbo
+.vercel
+.vinext
+next-env.d.ts
+
+# TypeScript
+*.tsbuildinfo
+
+# Native and browser build artifacts
+frontend/src-tauri/target/
+frontend/src-tauri/gen/
+frontend/test-results/
+frontend/playwright-report/
+frontend/public/.well-known/
+frontend/src-tauri/tauri.links.conf.json
+
+# Optional variant preparation
+.variant-prepare.lock/
+frontend/public/branding/
+
+.variant-prepared.json
+
+# Git worktrees
+.claude/worktrees/
+
+# Decrypted SOPS output: only *.enc.* files are committed (docs/development/secrets.md)
+*.dec.*
+
+# Per-person SOPS variables (docs/development/secrets.md)
+local.enc.env
